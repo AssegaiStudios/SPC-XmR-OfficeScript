@@ -1,0 +1,1144 @@
+/**
+ * SPC O365 XmR tool v1.0 - two-tab Office Script build.
+ * SPC XmR charting for Excel Online and Microsoft 365 using Office Scripts (no VBA required)
+ *
+ * Workbook design:
+ *   - Front sheet: user data, settings, charts and summary statistics.
+ *   - Calculation Sheet: generated calculation table used by the charts.
+ *
+ * How to use:
+ *   1. Fill the Front sheet.
+ *   2. Run the script.
+ *
+ * The script rebuilds the hidden Calculation Sheet from the Front sheet, 
+ * recreates the SPC and moving range charts, applies the chosen 
+ * axis/date formats and the AA15 Percentage/Number dropdown, 
+ * and refreshes the summary-statistics block on the Front sheet.
+ *
+ * Chart placement:
+ *   - SPC chart: L10:W30
+ *   - Moving range chart: L31:W37
+ * 
+ */
+const NHS_SHIFT_POINTS = 7;
+const NHS_TREND_POINTS = 6;
+
+function main(workbook: ExcelScript.Workbook) {
+  const front = requireWorksheet(workbook, "Front sheet");
+  const calc = requireWorksheet(workbook, "Calculation Sheet");
+
+  const config = readConfig(front);
+  const points = readFrontSheetData(front).filter(p => p.date !== null && p.value !== null);
+  const interventions = readEvents(front, "Interventions annotation");
+  const recalculations = readRecalculationEvents(front);
+  const chartAnnotations = readSingleChartAnnotation(front);
+
+  const result = buildSpc(points, interventions, recalculations, config);
+
+  writeCalculationSheet(calc, result, interventions, recalculations, chartAnnotations, config);
+  writeSummary(front, result, config);
+  rebuildCharts(front, calc, result, interventions, recalculations, chartAnnotations, config);
+
+  workbook.getApplication().calculate(ExcelScript.CalculationType.full);
+  front.activate();
+  front.getRange("A1").select();
+}
+
+interface SpcConfig {
+  target: number | null;
+  significancePoints: number;
+  baselinePoints: number | null;
+  improvement: string;
+  minAxis: number | null;
+  maxAxis: number | null;
+  numberFormat: string;
+  dateFormat: string;
+  title: string;
+  team: string;
+  measure: string;
+}
+
+interface InputPoint {
+  index: number;
+  date: number | null;
+  value: number | null;
+}
+
+interface EventPoint {
+  date: number;
+  comment: string;
+}
+
+interface SpcRow {
+  index: number;
+  date: number;
+  value: number;
+  segment: number;
+  mean: number | null;
+  ucl: number | null;
+  lcl: number | null;
+  movingRange: number | null;
+  mrMean: number | null;
+  mrUcl: number | null;
+  outsideLimit: boolean;
+  shift: boolean;
+  trend: boolean;
+  twoOfThree: boolean;
+  specialCauseHigh: number | null;
+  specialCauseLow: number | null;
+  shiftHigh: number | null;
+  shiftLow: number | null;
+  trendHigh: number | null;
+  trendLow: number | null;
+  twoOfThreeHigh: number | null;
+  twoOfThreeLow: number | null;
+  twoOfThreeSide: number;
+  trendDirection: number;
+  interventionValues: (number | null)[];
+  recalculationValues: (number | null)[];
+}
+
+interface SpcBuildResult {
+  rows: SpcRow[];
+  mean: number | null;
+  mrMean: number | null;
+  threeSigma: number | null;
+  ucl: number | null;
+  lcl: number | null;
+  mrUcl: number | null;
+  outsideCount: number;
+  shiftCount: number;
+  trendCount: number;
+  twoOfThreeCount: number;
+}
+
+function requireWorksheet(workbook: ExcelScript.Workbook, name: string): ExcelScript.Worksheet {
+  const sheet = workbook.getWorksheet(name);
+  if (!sheet) throw new Error(`Missing worksheet: ${name}`);
+  return sheet;
+}
+
+function readConfig(front: ExcelScript.Worksheet): SpcConfig {
+  const target = toNumber(front.getRange("O9").getValue());
+  const sig = toNumber(front.getRange("U8").getValue());
+  const baseline = toNumber(front.getRange("U9").getValue());
+  return {
+    target,
+    significancePoints: sig && sig > 0 ? Math.floor(sig) : 6,
+    baselinePoints: baseline && baseline >= 2 ? Math.floor(baseline) : null,
+    improvement: String(front.getRange("F8").getValue() ?? "High is good"),
+    // AA13 and AA14 are OUTPUT cells populated by this script, so do not read them as manual axis inputs.
+    // Legacy/manual override cells can still be supplied in AA21 and AD19 if required.
+    minAxis: toNumber(firstNonBlank(front, ["A21"])),
+    maxAxis: toNumber(firstNonBlank(front, ["AD19"])),
+    numberFormat: normaliseNumberFormat(firstNonBlank(front, ["AA15"])),
+    dateFormat: String(firstNonBlank(front, ["AA16", "AD21"]) ?? "mmm yy"),
+    title: String(front.getRange("F5").getValue() ?? "SPC chart"),
+    team: String(front.getRange("F6").getValue() ?? ""),
+    measure: String(front.getRange("F7").getValue() ?? "")
+  };
+}
+
+function firstNonBlank(sheet: ExcelScript.Worksheet, addresses: string[]): string | number | boolean | null {
+  for (const address of addresses) {
+    const value = sheet.getRange(address).getValue();
+    if (value !== null && value !== "") return value;
+  }
+  return null;
+}
+
+function normaliseNumberFormat(value: string | number | boolean | null): string {
+  let rawValue: string = "Percentage";
+
+  if (typeof value === "string") {
+    rawValue = value;
+  } else if (typeof value === "number" || typeof value === "boolean") {
+    rawValue = value.toString();
+  }
+
+  const selected: string = rawValue.trim().toLowerCase();
+  if (selected === "number" || selected === "numbers" || selected === "numeric") return "Number";
+  return "Percentage";
+}
+
+
+function readFrontSheetData(front: ExcelScript.Worksheet): InputPoint[] {
+  const blocks = [
+    { date: "C10:C37", value: "D10:D37" },
+    { date: "E10:E37", value: "F10:F37" },
+    { date: "G10:G37", value: "H10:H37" },
+    { date: "I10:I37", value: "J10:J37" }
+  ];
+
+  const points: InputPoint[] = [];
+  let index = 1;
+  for (const block of blocks) {
+    const dates = front.getRange(block.date).getValues();
+    const values = front.getRange(block.value).getValues();
+    for (let i = 0; i < dates.length; i++) {
+      const date = toExcelDateNumber(dates[i][0]);
+      const value = toNumber(values[i][0]);
+      if (date !== null || value !== null) {
+        points.push({ index, date, value });
+      }
+      index++;
+    }
+  }
+  return points;
+}
+
+function readEvents(front: ExcelScript.Worksheet, labelText: string): EventPoint[] {
+  const used = front.getUsedRange();
+  if (!used) return [];
+
+  const values = used.getValues();
+  const rowOffset = used.getRowIndex();
+  const colOffset = used.getColumnIndex();
+  let labelRow = -1;
+
+  for (let r = 0; r < values.length; r++) {
+    for (let c = 0; c < values[r].length; c++) {
+      const text = String(values[r][c] ?? "");
+      if (text.toLowerCase().indexOf(labelText.toLowerCase()) >= 0) {
+        labelRow = rowOffset + r;
+        break;
+      }
+    }
+    if (labelRow >= 0) break;
+  }
+  if (labelRow < 0) return [];
+
+  const events: EventPoint[] = [];
+  const scanStart = labelRow + 1;
+  const scanEnd = Math.min(labelRow + 14, 58);
+
+  // The old template used AD26/28/30 etc. The new v4.1 mock-up moved the
+  // section upward. This scanner reads either layout by looking for date-like
+  // cells in AC:AE under the heading.
+  for (let row = scanStart; row <= scanEnd; row++) {
+    const rowValues = front.getRangeByIndexes(row, 28, 1, 5).getValues()[0]; // AC:AG, zero-based column 28
+    const joined = rowValues.map(v => String(v ?? "")).join(" ").toLowerCase();
+    if (row > scanStart && joined.indexOf("recalculating") >= 0) break;
+    if (joined === "") continue;
+    if (joined.trim() === "date") continue;
+
+    let date: number | null = null;
+    let comment = "";
+    for (let c = 0; c < rowValues.length; c++) {
+      const candidateDate = toExcelDateNumber(rowValues[c]);
+      if (date === null && candidateDate !== null) {
+        date = candidateDate;
+      } else if (rowValues[c] !== null && rowValues[c] !== "") {
+        const text = String(rowValues[c]);
+        if (text.toLowerCase() !== "date") comment = comment ? `${comment} ${text}` : text;
+      }
+    }
+    if (date !== null) events.push({ date, comment: comment || "Annotation" });
+  }
+
+  return events.slice(0, labelText.toLowerCase().indexOf("interventions") >= 0 ? 5 : 4);
+}
+
+function readRecalculationEvents(front: ExcelScript.Worksheet): EventPoint[] {
+  // Front sheet recalculation input:
+  //   Z25 = recalculation date
+  //   AA25 = recalculation comment
+  // If populated, this is the authoritative recalculation instruction.
+  // Otherwise, fall back to the older heading-scanned section.
+  const date: number | null = toExcelDateNumber(front.getRange("Z25").getValue());
+  const rawComment = front.getRange("AA25").getValue();
+  const comment: string = String(rawComment ?? "").trim();
+  if (date !== null) {
+    return [{ date, comment: comment || "Recalculation" }];
+  }
+  return readEvents(front, "Recalculating the process limits");
+}
+
+
+function readSingleChartAnnotation(front: ExcelScript.Worksheet): EventPoint[] {
+  // Front sheet annotation input:
+  //   Z21 = annotation date
+  //   AA21 = annotation comment
+  // If both cells are populated, the script plots a single marker-only series at
+  // the matching SPC data point and uses the comment as the chart data label.
+  const date: number | null = toExcelDateNumber(front.getRange("Z21").getValue());
+  const rawComment = front.getRange("AA21").getValue();
+  const comment: string = String(rawComment ?? "").trim();
+  if (date === null || comment === "") return [];
+  return [{ date, comment }];
+}
+
+function buildSpc(points: InputPoint[], interventions: EventPoint[], recalculations: EventPoint[], config: SpcConfig): SpcBuildResult {
+  const sorted = points
+    .filter(p => p.date !== null && p.value !== null)
+    .map(p => ({ index: p.index, date: p.date as number, value: p.value as number }))
+    .sort((a, b) => a.date - b.date);
+
+  const recalcs = recalculations.map(e => e.date).sort((a, b) => a - b);
+  const rows: SpcRow[] = [];
+
+  const getSegment = (date: number): number => {
+    let seg = 1;
+    for (const d of recalcs) if (date >= d) seg++;
+    return seg;
+  };
+
+  for (let i = 0; i < sorted.length; i++) {
+    rows.push({
+      index: i + 1,
+      date: sorted[i].date,
+      value: sorted[i].value,
+      segment: getSegment(sorted[i].date),
+      mean: null,
+      ucl: null,
+      lcl: null,
+      movingRange: null,
+      mrMean: null,
+      mrUcl: null,
+      outsideLimit: false,
+      shift: false,
+      trend: false,
+      twoOfThree: false,
+      specialCauseHigh: null,
+      specialCauseLow: null,
+      shiftHigh: null,
+      shiftLow: null,
+      trendHigh: null,
+      trendLow: null,
+      twoOfThreeHigh: null,
+      twoOfThreeLow: null,
+      twoOfThreeSide: 0,
+      trendDirection: 0,
+      interventionValues: [],
+      recalculationValues: []
+    });
+  }
+
+  const maxSegment = rows.reduce((m, r) => Math.max(m, r.segment), 0);
+  for (let segment = 1; segment <= maxSegment; segment++) {
+    const segRows = rows.filter(r => r.segment === segment);
+    if (segRows.length === 0) continue;
+    const baselineN = config.baselinePoints ? Math.min(config.baselinePoints, segRows.length) : segRows.length;
+    const baselineRows = segRows.slice(0, baselineN);
+    const mean = average(baselineRows.map(r => r.value));
+    const mrs: number[] = [];
+    for (let i = 1; i < baselineRows.length; i++) {
+      mrs.push(Math.abs(baselineRows[i].value - baselineRows[i - 1].value));
+    }
+    const mrMean = average(mrs);
+    const threeSigma = mrMean === null ? null : mrMean * 2.66;
+    const ucl = mean !== null && threeSigma !== null ? mean + threeSigma : null;
+    const lcl = mean !== null && threeSigma !== null ? mean - threeSigma : null;
+    const mrUcl = mrMean === null ? null : mrMean * 3.27;
+
+    for (let i = 0; i < segRows.length; i++) {
+      const r = segRows[i];
+      r.mean = mean;
+      r.ucl = ucl;
+      r.lcl = lcl;
+      r.mrMean = mrMean;
+      r.mrUcl = mrUcl;
+      if (i > 0) r.movingRange = Math.abs(r.value - segRows[i - 1].value);
+      r.outsideLimit = ucl !== null && lcl !== null && (r.value > ucl || r.value < lcl);
+      r.specialCauseHigh = ucl !== null && r.value > ucl ? r.value : null;
+      r.specialCauseLow = lcl !== null && r.value < lcl ? r.value : null;
+    }
+  }
+
+  flagRuns(rows, NHS_SHIFT_POINTS);
+  flagTrends(rows, NHS_TREND_POINTS);
+  flagTwoOfThree(rows);
+  assignNhsSignalMarkerSeries(rows);
+
+  rows.forEach(row => {
+    row.interventionValues = interventions.map(ev => sameExcelDate(row.date, ev.date) ? row.value : null);
+    row.recalculationValues = recalculations.map(ev => sameExcelDate(row.date, ev.date) ? row.value : null);
+  });
+
+  const last = rows.length > 0 ? rows[rows.length - 1] : null;
+  return {
+    rows,
+    mean: last ? last.mean : null,
+    mrMean: last ? last.mrMean : null,
+    threeSigma: last && last.mrMean !== null ? last.mrMean * 2.66 : null,
+    ucl: last ? last.ucl : null,
+    lcl: last ? last.lcl : null,
+    mrUcl: last ? last.mrUcl : null,
+    outsideCount: rows.filter(r => r.outsideLimit).length,
+    shiftCount: rows.filter(r => r.shift).length,
+    trendCount: rows.filter(r => r.trend).length,
+    twoOfThreeCount: rows.filter(r => r.twoOfThree).length
+  };
+}
+
+function flagRuns(rows: SpcRow[], runLength: number) {
+  let currentSegment = -1;
+  let side = 0;
+  let count = 0;
+  const runIndexes: number[] = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const thisSide = r.mean === null ? 0 : (r.value > r.mean ? 1 : (r.value < r.mean ? -1 : 0));
+    if (r.segment !== currentSegment || thisSide === 0 || thisSide !== side) {
+      runIndexes.length = 0;
+      count = thisSide === 0 ? 0 : 1;
+      side = thisSide;
+      currentSegment = r.segment;
+      if (thisSide !== 0) runIndexes.push(i);
+    } else {
+      count++;
+      runIndexes.push(i);
+    }
+    if (count >= runLength) runIndexes.forEach(idx => rows[idx].shift = true);
+  }
+}
+
+function flagTrends(rows: SpcRow[], trendLength: number) {
+  let direction = 0;
+  let count = 1;
+  let indexes: number[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const prev = rows[i - 1];
+    const curr = rows[i];
+    const dir = curr.segment === prev.segment ? (curr.value > prev.value ? 1 : (curr.value < prev.value ? -1 : 0)) : 0;
+    if (dir === 0 || dir !== direction) {
+      direction = dir;
+      count = dir === 0 ? 1 : 2;
+      indexes = dir === 0 ? [] : [i - 1, i];
+    } else {
+      count++;
+      indexes.push(i);
+    }
+    if (count >= trendLength) indexes.forEach(idx => { rows[idx].trend = true; rows[idx].trendDirection = direction; });
+  }
+}
+
+function flagTwoOfThree(rows: SpcRow[]) {
+  for (let i = 2; i < rows.length; i++) {
+    const window = [rows[i - 2], rows[i - 1], rows[i]];
+    if (window[0].segment !== window[1].segment || window[1].segment !== window[2].segment) continue;
+    const highCount = window.filter(r => r.mean !== null && r.mrMean !== null && r.value > (r.mean + 2 * (r.mrMean / 1.128))).length;
+    const lowCount = window.filter(r => r.mean !== null && r.mrMean !== null && r.value < (r.mean - 2 * (r.mrMean / 1.128))).length;
+    if (highCount >= 2) window.forEach(r => { r.twoOfThree = true; r.twoOfThreeSide = 1; });
+    if (lowCount >= 2) window.forEach(r => { r.twoOfThree = true; r.twoOfThreeSide = -1; });
+  }
+}
+
+function assignNhsSignalMarkerSeries(rows: SpcRow[]): void {
+  for (const r of rows) {
+    if (r.specialCauseHigh !== null) r.specialCauseHigh = r.value;
+    if (r.specialCauseLow !== null) r.specialCauseLow = r.value;
+
+    if (r.shift && r.mean !== null) {
+      if (r.value > r.mean) r.shiftHigh = r.value;
+      if (r.value < r.mean) r.shiftLow = r.value;
+    }
+
+    if (r.trend) {
+      if (r.trendDirection > 0) r.trendHigh = r.value;
+      if (r.trendDirection < 0) r.trendLow = r.value;
+    }
+
+    if (r.twoOfThree) {
+      if (r.twoOfThreeSide > 0) r.twoOfThreeHigh = r.value;
+      if (r.twoOfThreeSide < 0) r.twoOfThreeLow = r.value;
+    }
+  }
+}
+
+
+interface NhsCompactSignalValues {
+  neither: number | null;
+  concern: number | null;
+  improvement: number | null;
+}
+
+function getNhsCompactSignalValues(row: SpcRow, improvementDirection: string): NhsCompactSignalValues {
+  const direction: string = improvementDirection.toLowerCase();
+  const lowIsGood: boolean = direction.indexOf("low") >= 0 || direction.indexOf("decrease") >= 0 || direction.indexOf("reduction") >= 0;
+
+  const hasAnySignal: boolean =
+    row.specialCauseHigh !== null || row.specialCauseLow !== null ||
+    row.shiftHigh !== null || row.shiftLow !== null ||
+    row.trendHigh !== null || row.trendLow !== null ||
+    row.twoOfThreeHigh !== null || row.twoOfThreeLow !== null;
+
+  let concern: number | null = null;
+  let improvement: number | null = null;
+
+  // NHS compact chart logic:
+  // - The grey Value series always carries the line.
+  // - Signal series are marker-only overlays.
+  // - Points outside the process limits take priority.
+  // - Other signal points are classified by whether the observed value is above or below the mean.
+  // This prevents the marker-only series from drawing a blue/orange segment through adjacent points
+  // such as Apr-25 and Jul-25 in the test data.
+  const outsideHigh: boolean = row.ucl !== null && row.value > row.ucl;
+  const outsideLow: boolean = row.lcl !== null && row.value < row.lcl;
+
+  if (outsideHigh) {
+    if (lowIsGood) concern = row.value;
+    else improvement = row.value;
+  } else if (outsideLow) {
+    if (lowIsGood) improvement = row.value;
+    else concern = row.value;
+  } else if (hasAnySignal && row.mean !== null) {
+    if (row.value > row.mean) {
+      if (lowIsGood) concern = row.value;
+      else improvement = row.value;
+    } else if (row.value < row.mean) {
+      if (lowIsGood) improvement = row.value;
+      else concern = row.value;
+    } else {
+      // Rare case: signal point exactly on the mean. Keep it visible but neutral.
+      return { neither: row.value, concern: null, improvement: null };
+    }
+  }
+
+  return {
+    neither: null,
+    concern,
+    improvement
+  };
+}
+
+function writeCalculationSheet(calc: ExcelScript.Worksheet, result: SpcBuildResult, interventions: EventPoint[], recalculations: EventPoint[], chartAnnotations: EventPoint[], config: SpcConfig) {
+  const used = calc.getUsedRange();
+  if (used) used.clear(ExcelScript.ClearApplyTo.all);
+
+  // Series order is intentional: Excel draws later series over earlier series.
+  // Put the grey Value line before the special-cause marker series so the orange/blue
+  // points sit on top of the line, matching the NHS Making Data Count chart.
+  const spcHeaders = [
+    "Index", "Date", "Target", "Mean",
+    "Value", "UCL", "LCL",
+    "special cause neither", "Special cause - concern", "Special cause - improvement",
+    ...chartAnnotations.map((e, i) => ` `),
+    ...interventions.map((e, i) => ` `),
+    ...recalculations.map((e, i) => `Step change ${i + 1}: ${e.comment}`)
+  ];
+
+  const spcData = result.rows.map(r => {
+    const signal = getNhsCompactSignalValues(r, config.improvement);
+    return [
+      r.index, r.date, blank(config.target), blank(r.mean),
+      r.value, blank(r.ucl), blank(r.lcl),
+      blank(signal.neither), blank(signal.concern), blank(signal.improvement),
+      ...chartAnnotations.map((ev: EventPoint) => sameExcelDate(r.date, ev.date) ? r.value : null).map((v: number | null) => blank(v)),
+      ...r.interventionValues.map((v: number | null) => blank(v)),
+      ...r.recalculationValues.map((v: number | null) => blank(v))
+    ];
+  });
+
+  calc.getRange("A1").setValue("SPC chart data");
+  calc.getRangeByIndexes(1, 0, 1, spcHeaders.length).setValues([spcHeaders]);
+  if (spcData.length > 0) calc.getRangeByIndexes(2, 0, spcData.length, spcHeaders.length).setValues(spcData);
+
+  const mrStartRow = Math.max(5 + result.rows.length, 20);
+  const mrHeaders = ["Index", "Date", "Moving range", "MR mean", "MR UCL", "MR high point"];
+  const mrData = result.rows.map(r => [
+    r.index, r.date, blank(r.movingRange), blank(r.mrMean), blank(r.mrUcl),
+    r.movingRange !== null && r.mrUcl !== null && r.movingRange > r.mrUcl ? r.movingRange : null
+  ]);
+
+  calc.getRangeByIndexes(mrStartRow, 0, 1, 1).setValues([["Moving range chart data"]]);
+  calc.getRangeByIndexes(mrStartRow + 1, 0, 1, mrHeaders.length).setValues([mrHeaders]);
+  if (mrData.length > 0) calc.getRangeByIndexes(mrStartRow + 2, 0, mrData.length, mrHeaders.length).setValues(mrData);
+
+  const statsStart = mrStartRow + result.rows.length + 5;
+  const stats = [
+    ["Statistic", "Value"],
+    ["Mean observation", blank(result.mean)],
+    ["Average moving range", blank(result.mrMean)],
+    ["Three sigma", blank(result.threeSigma)],
+    ["Upper process limit", blank(result.ucl)],
+    ["Lower process limit", blank(result.lcl)],
+    ["Upper moving range limit", blank(result.mrUcl)],
+    ["Outside process limits", result.outsideCount],
+    ["Shift/run flags", result.shiftCount],
+    ["Trend flags", result.trendCount],
+    ["2 of 3 flags", result.twoOfThreeCount]
+  ];
+  calc.getRangeByIndexes(statsStart, 0, stats.length, 2).setValues(stats);
+
+  const dateFormat = excelDateFormat(config.dateFormat);
+  if (result.rows.length > 0) {
+    calc.getRangeByIndexes(2, 1, result.rows.length, 1).setNumberFormat(dateFormat);
+    calc.getRangeByIndexes(mrStartRow + 2, 1, result.rows.length, 1).setNumberFormat(dateFormat);
+  }
+  calc.getUsedRange()?.getFormat().autofitColumns();
+}
+
+function writeSummary(front: ExcelScript.Worksheet, result: SpcBuildResult, config: SpcConfig) {
+  front.getRange("F41").setValue(blank(result.mean));
+  front.getRange("F43").setValue(blank(result.mrMean));
+  front.getRange("F45").setValue(blank(result.threeSigma));
+
+  // The front-sheet template has the process-limit label in C47 and the displayed
+  // lower/upper process limit pair in F47. Do not write the lower limit into the
+  // label cell, otherwise the label is overwritten and the upper value appears
+  // outside the summary table.
+  front.getRange("C47").setValue("Upper limit / lower limit");
+  front.getRange("F47").setValue(formatProcessLimitPair(result.ucl, result.lcl, config.numberFormat));
+  front.getRange("G47").clear(ExcelScript.ClearApplyTo.contents);
+
+  front.getRange("F49").setValue(blank(result.mrUcl));
+
+  const summaryNumberFormat = axisFormat(config.numberFormat);
+  front.getRange("F41").setNumberFormat(summaryNumberFormat);
+  front.getRange("F43").setNumberFormat(summaryNumberFormat);
+  front.getRange("F45").setNumberFormat(summaryNumberFormat);
+  front.getRange("F47").setNumberFormat("@");
+  front.getRange("F49").setNumberFormat(summaryNumberFormat);
+
+  front.getRange("I44").setValue(result.outsideCount ? `${result.outsideCount} point(s) outside process limits.` : "No points outside process limits.");
+  front.getRange("I46").setValue(result.shiftCount ? `${result.shiftCount} point(s) involved in a shift/run.` : "No shift/run detected.");
+  front.getRange("I48").setValue(result.trendCount ? `${result.trendCount} point(s) involved in a trend.` : "No trend detected.");
+  front.getRange("I50").setValue(result.twoOfThreeCount ? `${result.twoOfThreeCount} point(s) involved in a 2-of-3 warning.` : "No 2-of-3 warning detected.");
+}
+
+function formatProcessLimitPair(lower: number | null, upper: number | null, numberFormat: string): string {
+  const lowerText: string = formatSummaryValue(lower, numberFormat);
+  const upperText: string = formatSummaryValue(upper, numberFormat);
+  if (lowerText === "" && upperText === "") return "";
+  return `${lowerText} / ${upperText}`;
+}
+
+function formatSummaryValue(value: number | null, numberFormat: string): string {
+  if (value === null || isNaN(value)) return "";
+  switch (numberFormat) {
+    case "Integer": return value.toFixed(0);
+    case "Decimal": return value.toFixed(1);
+    case "Currency": return `£${value.toFixed(0)}`;
+    case "Time": return value.toString();
+    case "Percentage":
+    default: return `${(value * 100).toFixed(2)}%`;
+  }
+}
+
+function rebuildCharts(front: ExcelScript.Worksheet, calc: ExcelScript.Worksheet, result: SpcBuildResult, interventions: EventPoint[], recalculations: EventPoint[], chartAnnotations: EventPoint[], config: SpcConfig) {
+  front.getCharts().forEach(chart => chart.delete());
+  if (result.rows.length === 0) return;
+
+  // Only the core NHS chart series are included in the chart source range.
+  // Annotations are applied as labels to existing points, so they do not create legend entries.
+  // Intervention/recalculation helper columns remain on the calculation sheet but are not plotted as legend series.
+  const spcColumnCount = 10;
+  const spcRange = calc.getRangeByIndexes(1, 1, result.rows.length + 1, spcColumnCount - 1); // Date onward
+  const spc = front.addChart(ExcelScript.ChartType.line, spcRange, ExcelScript.ChartSeriesBy.columns);
+  spc.setPosition(front.getRange("L10"), front.getRange("W30"));
+  spc.getTitle().setText(config.title || "SPC chart");
+  spc.getLegend().setPosition(ExcelScript.ChartLegendPosition.bottom);
+  spc.getAxes().getValueAxis().setNumberFormat(axisFormat(config.numberFormat));
+  spc.getAxes().getCategoryAxis().setNumberFormat(excelDateFormat(config.dateFormat));
+  spc.getAxes().getCategoryAxis().setTickLabelPosition(ExcelScript.ChartAxisTickLabelPosition.low);
+  const spcAxisBounds: AxisBounds = applyAxisLimits(spc, config, getSpcObservedAndControlLimitAxisValues(result, config));
+  writeSpcAxisSettings(front, spcAxisBounds, config);
+  applyNhsSpcChartFormatting(spc, chartAnnotations, result, config.improvement);
+
+  const mrStartRow = Math.max(5 + result.rows.length, 20);
+  const mrRange = calc.getRangeByIndexes(mrStartRow + 1, 1, result.rows.length + 1, 5); // Date onward
+  const mr = front.addChart(ExcelScript.ChartType.line, mrRange, ExcelScript.ChartSeriesBy.columns);
+  mr.setPosition(front.getRange("L31"), front.getRange("W37"));
+  mr.getTitle().setText(config.title ? `${config.title} - moving range` : "Moving range");
+  mr.getLegend().setPosition(ExcelScript.ChartLegendPosition.bottom);
+  mr.getAxes().getValueAxis().setNumberFormat(axisFormat(config.numberFormat));
+  mr.getAxes().getCategoryAxis().setNumberFormat(excelDateFormat(config.dateFormat));
+  mr.getAxes().getCategoryAxis().setTickLabelPosition(ExcelScript.ChartAxisTickLabelPosition.low);
+  applyAxisLimits(mr, config, getMovingRangeAxisValues(result));
+  applyNhsMovingRangeChartFormatting(mr);
+}
+
+
+const NHS_MDC_GREY = "#A6A6A6";
+const NHS_MDC_DARK_GREY = "#7F7F7F";
+const NHS_MDC_BLACK = "#000000";
+const NHS_MDC_BLUE = "#00A3E0";
+const NHS_MDC_ORANGE = "#F28C00";
+const NHS_MDC_PURPLE = "#7A1B72";
+const NHS_MDC_RED = "#FF0000";
+const NHS_MDC_PURPLE_DOT = "#7030A0";
+
+function applyNhsSpcChartFormatting(chart: ExcelScript.Chart, chartAnnotations: EventPoint[], result: SpcBuildResult, improvementDirection: string): void {
+  chart.getFormat().getFill().setSolidColor("#FFFFFF");
+  chart.getPlotArea().getFormat().getFill().setSolidColor("#FFFFFF");
+  chart.getLegend().setPosition(ExcelScript.ChartLegendPosition.bottom);
+
+  const series: ExcelScript.ChartSeries[] = chart.getSeries();
+  for (let i = 0; i < series.length; i++) {
+    try { series[i].setHasDataLabels(false); } catch (e) { /* cosmetic only */ }
+  }
+  if (series.length < 8) return;
+
+  const standardNames: string[] = [
+    "Target", "Mean", "Value", "UCL", "LCL",
+    "special cause neither", "Special cause - concern", "Special cause - improvement"
+  ];
+  for (let i = 0; i < standardNames.length && i < series.length; i++) {
+    safeSetSeriesName(series[i], standardNames[i]);
+  }
+
+  formatLineSeries(series[0], NHS_MDC_RED, 2, ExcelScript.ChartMarkerStyle.none, 2); // Target
+  formatLineSeries(series[1], NHS_MDC_BLACK, 1, ExcelScript.ChartMarkerStyle.none, 2); // Mean
+  formatLineSeries(series[2], NHS_MDC_GREY, 2, ExcelScript.ChartMarkerStyle.circle, 5); // Value
+  formatDashedLineSeries(series[3], NHS_MDC_DARK_GREY, 2); // UCL
+  formatDashedLineSeries(series[4], NHS_MDC_DARK_GREY, 2); // LCL
+
+  // Marker-only signal series sit above the grey Value line.
+  formatMarkerOnlySeries(series[5], NHS_MDC_PURPLE_DOT, ExcelScript.ChartMarkerStyle.circle, 5);
+  formatMarkerOnlySeries(series[6], NHS_MDC_ORANGE, ExcelScript.ChartMarkerStyle.circle, 8);
+  formatMarkerOnlySeries(series[7], NHS_MDC_BLUE, ExcelScript.ChartMarkerStyle.circle, 8);
+
+  // Add Z21/AA21 comment as a data label on the existing plotted point.
+  // This avoids creating an annotation/intervention legend item.
+  applyInlineChartAnnotations(series, result, chartAnnotations, improvementDirection);
+}
+
+function applyInlineChartAnnotations(series: ExcelScript.ChartSeries[], result: SpcBuildResult, annotations: EventPoint[], improvementDirection: string): void {
+  if (annotations.length === 0 || result.rows.length === 0 || series.length < 8) return;
+
+  for (let a = 0; a < annotations.length; a++) {
+    const annotation: EventPoint = annotations[a];
+    const pointIndex: number = result.rows.findIndex((r: SpcRow) => sameExcelDate(r.date, annotation.date));
+    if (pointIndex < 0) continue;
+
+    const row: SpcRow = result.rows[pointIndex];
+    const signal = getNhsCompactSignalValues(row, improvementDirection);
+    let targetSeriesIndex = 2; // Value series by default.
+    if (signal.neither !== null) targetSeriesIndex = 5;
+    if (signal.concern !== null) targetSeriesIndex = 6;
+    if (signal.improvement !== null) targetSeriesIndex = 7;
+
+    showSinglePointTextLabel(series[targetSeriesIndex], pointIndex, annotation.comment);
+  }
+}
+
+function showSinglePointTextLabel(series: ExcelScript.ChartSeries, pointIndex: number, annotationText: string): void {
+  if (annotationText.trim() === "") return;
+
+  try { series.setHasDataLabels(true); } catch (e) { /* cosmetic only */ }
+
+  const labels: ExcelScript.ChartDataLabels = series.getDataLabels();
+  try { labels.setShowValue(false); } catch (e) { /* cosmetic only */ }
+  try { labels.setShowCategoryName(false); } catch (e) { /* cosmetic only */ }
+  try { labels.setShowLegendKey(false); } catch (e) { /* cosmetic only */ }
+  try { labels.setShowSeriesName(false); } catch (e) { /* cosmetic only */ }
+  try { labels.setPosition(ExcelScript.ChartDataLabelPosition.right); } catch (e) { /* cosmetic only */ }
+
+  const optionalLabels: OptionalChartDataLabelsApi = labels as unknown as OptionalChartDataLabelsApi;
+  try { if (optionalLabels.setNumberFormat) optionalLabels.setNumberFormat(';;;'); } catch (e) { /* cosmetic only */ }
+  try { if (optionalLabels.setSeparator) optionalLabels.setSeparator(''); } catch (e) { /* cosmetic only */ }
+
+  try {
+    const points: ExcelScript.ChartPoint[] = series.getPoints();
+    for (let i = 0; i < points.length; i++) {
+      const optionalPoint: OptionalChartPointApi = points[i] as unknown as OptionalChartPointApi;
+      if (optionalPoint.getDataLabel) {
+        const dataLabel: OptionalChartDataLabelApi = optionalPoint.getDataLabel();
+        if (dataLabel.setVisible) dataLabel.setVisible(i === pointIndex);
+        if (i === pointIndex && dataLabel.setText) dataLabel.setText(annotationText);
+      }
+    }
+  } catch (e) {
+    // If point-level labels are not exposed, leave series labels disabled rather than
+    // showing unwanted numeric values across the chart.
+  }
+}
+
+interface OptionalChartLegendEntryApi {
+  delete?: () => void;
+}
+
+interface OptionalChartLegendApi {
+  getLegendEntries?: () => OptionalChartLegendEntryApi[];
+}
+
+function hideLegendEntries(chart: ExcelScript.Chart, startIndex: number, count: number): void {
+  if (count <= 0) return;
+  try {
+    const legend: OptionalChartLegendApi = chart.getLegend() as unknown as OptionalChartLegendApi;
+    if (!legend.getLegendEntries) return;
+    const entries: OptionalChartLegendEntryApi[] = legend.getLegendEntries();
+    for (let i = startIndex + count - 1; i >= startIndex; i--) {
+      if (i >= 0 && i < entries.length && entries[i].delete) {
+        entries[i].delete();
+      }
+    }
+  } catch (e) {
+    // Some Excel Online builds do not expose individual legend entries.
+    // In that case the helper series names are blanked above, so no text appears.
+  }
+}
+
+interface NhsSpecialCauseColours {
+  high: string;
+  low: string;
+}
+
+function getSpecialCauseColours(improvementDirection: string): NhsSpecialCauseColours {
+  const direction: string = improvementDirection.toLowerCase();
+  const lowIsGood: boolean = direction.indexOf("low") >= 0 || direction.indexOf("decrease") >= 0 || direction.indexOf("reduction") >= 0;
+  return lowIsGood
+    ? { high: NHS_MDC_ORANGE, low: NHS_MDC_BLUE }
+    : { high: NHS_MDC_BLUE, low: NHS_MDC_ORANGE };
+}
+
+function applyNhsMovingRangeChartFormatting(chart: ExcelScript.Chart): void {
+  chart.getFormat().getFill().setSolidColor("#FFFFFF");
+  chart.getPlotArea().getFormat().getFill().setSolidColor("#FFFFFF");
+  chart.getLegend().setPosition(ExcelScript.ChartLegendPosition.bottom);
+
+  const series: ExcelScript.ChartSeries[] = chart.getSeries();
+  if (series.length < 3) return;
+  safeSetSeriesName(series[0], "Moving range");
+  safeSetSeriesName(series[1], "MR mean");
+  safeSetSeriesName(series[2], "MR UCL");
+  if (series.length > 3) safeSetSeriesName(series[3], "Outside MR limit");
+  formatLineSeries(series[0], NHS_MDC_GREY, 2, ExcelScript.ChartMarkerStyle.circle, 4); // MR/common cause
+  formatLineSeries(series[1], NHS_MDC_BLACK, 1, ExcelScript.ChartMarkerStyle.none, 2); // MR mean
+  formatDashedLineSeries(series[2], NHS_MDC_DARK_GREY, 1); // MR UCL
+  if (series.length > 3) formatMarkerOnlySeries(series[3], NHS_MDC_ORANGE, ExcelScript.ChartMarkerStyle.circle, 7);
+}
+
+
+
+function showSeriesNameDataLabel(series: ExcelScript.ChartSeries): void {
+  showAnnotationTextOnlyDataLabel(series, "");
+}
+
+interface OptionalChartDataLabelsApi {
+  setNumberFormat?: (formatCode: string) => void;
+  setSeparator?: (separator: string) => void;
+}
+
+interface OptionalChartDataLabelApi {
+  setText?: (text: string) => void;
+  setVisible?: (visible: boolean) => void;
+}
+
+interface OptionalChartPointApi {
+  getDataLabel?: () => OptionalChartDataLabelApi;
+}
+
+function showAnnotationTextOnlyDataLabel(series: ExcelScript.ChartSeries, annotationText: string): void {
+  // Force annotation labels to show text only. Some Excel Online builds ignore
+  // setShowValue(false), so also apply a hidden numeric number format and, where
+  // supported, overwrite the individual point label text.
+  try { series.setHasDataLabels(true); } catch (e) { /* cosmetic only */ }
+
+  const labels: ExcelScript.ChartDataLabels = series.getDataLabels();
+  try { labels.setShowValue(false); } catch (e) { /* cosmetic only */ }
+  try { labels.setShowCategoryName(false); } catch (e) { /* cosmetic only */ }
+  try { labels.setShowLegendKey(false); } catch (e) { /* cosmetic only */ }
+  try { labels.setShowSeriesName(annotationText.length === 0); } catch (e) { /* cosmetic only */ }
+  try { labels.setPosition(ExcelScript.ChartDataLabelPosition.right); } catch (e) { /* cosmetic only */ }
+
+  const optionalLabels: OptionalChartDataLabelsApi = labels as unknown as OptionalChartDataLabelsApi;
+  try { if (optionalLabels.setNumberFormat) optionalLabels.setNumberFormat(';;;'); } catch (e) { /* cosmetic only */ }
+  try { if (optionalLabels.setSeparator) optionalLabels.setSeparator(''); } catch (e) { /* cosmetic only */ }
+
+  if (annotationText.length > 0) {
+    try {
+      const points: ExcelScript.ChartPoint[] = series.getPoints();
+      for (let i = 0; i < points.length; i++) {
+        const optionalPoint: OptionalChartPointApi = points[i] as unknown as OptionalChartPointApi;
+        if (optionalPoint.getDataLabel) {
+          const dataLabel: OptionalChartDataLabelApi = optionalPoint.getDataLabel();
+          if (dataLabel.setText) dataLabel.setText(annotationText);
+          if (dataLabel.setVisible) dataLabel.setVisible(true);
+        }
+      }
+    } catch (e) {
+      // If point-level custom text is not available, the hidden number format above
+      // still prevents the numeric value being displayed in supported builds.
+    }
+  }
+}
+
+function safeSetSeriesName(series: ExcelScript.ChartSeries, name: string): void {
+  try {
+    series.setName(name);
+  } catch (e) {
+    // Some Excel Online builds do not allow series names to be changed after creation.
+    // The calculation-sheet headers still carry the intended legend labels.
+  }
+}
+
+function formatDashedLineSeries(series: ExcelScript.ChartSeries, color: string, weight: number): void {
+  series.getFormat().getLine().setColor(color);
+  try {
+    series.getFormat().getLine().setLineStyle(ExcelScript.ChartLineStyle.dash);
+  } catch (e) {
+    series.getFormat().getLine().setLineStyle(ExcelScript.ChartLineStyle.continuous);
+  }
+  const safeWeight: number = Math.max(1, Math.round(weight));
+  try {
+    series.getFormat().getLine().setWeight(safeWeight);
+  } catch (e) {
+    // Cosmetic only.
+  }
+  series.setMarkerStyle(ExcelScript.ChartMarkerStyle.none);
+}
+
+function formatLineSeries(series: ExcelScript.ChartSeries, color: string, weight: number, markerStyle: ExcelScript.ChartMarkerStyle, markerSize: number): void {
+  series.getFormat().getLine().setColor(color);
+  series.getFormat().getLine().setLineStyle(ExcelScript.ChartLineStyle.continuous);
+  const safeWeight: number = Math.max(1, Math.round(weight));
+  try {
+    series.getFormat().getLine().setWeight(safeWeight);
+  } catch (e) {
+    // Some Excel Online builds reject line weights on certain chart series.
+    // Keep the chart runnable and retain the colour/marker formatting.
+  }
+  series.setMarkerStyle(markerStyle);
+  if (markerStyle !== ExcelScript.ChartMarkerStyle.none) {
+    series.setMarkerSize(markerSize);
+    series.setMarkerBackgroundColor(color);
+    series.setMarkerForegroundColor(color);
+  }
+}
+
+function formatMarkerOnlySeries(series: ExcelScript.ChartSeries, color: string, markerStyle: ExcelScript.ChartMarkerStyle, markerSize: number): void {
+  try {
+    series.getFormat().getLine().setLineStyle(ExcelScript.ChartLineStyle.none);
+  } catch (e) {
+    // Some Excel Online builds ignore line-style none. Setting a near-transparent colour is not supported,
+    // so keep the marker formatting as the important NHS visual cue.
+  }
+  series.getFormat().getLine().setColor(color);
+  try {
+    series.getFormat().getLine().setWeight(1);
+  } catch (e) {
+    // Cosmetic only.
+  }
+  series.setMarkerStyle(markerStyle);
+  series.setMarkerSize(markerSize);
+  series.setMarkerBackgroundColor(color);
+  series.setMarkerForegroundColor(color);
+}
+
+function formatInvisibleAnnotationSeries(series: ExcelScript.ChartSeries): void {
+  // Used only to place a comment label at the relevant date/value.
+  // Do not show a marker, otherwise the annotation changes the dot colour.
+  try {
+    series.getFormat().getLine().setLineStyle(ExcelScript.ChartLineStyle.none);
+  } catch (e) {
+    // Cosmetic only.
+  }
+  try {
+    series.getFormat().getLine().setColor("#FFFFFF");
+  } catch (e) {
+    // Cosmetic only.
+  }
+  try {
+    series.getFormat().getLine().setWeight(1);
+  } catch (e) {
+    // Cosmetic only.
+  }
+  try {
+    series.setMarkerStyle(ExcelScript.ChartMarkerStyle.none);
+  } catch (e) {
+    // Cosmetic only.
+  }
+}
+
+
+interface AxisBounds {
+  minimum: number | null;
+  maximum: number | null;
+}
+
+function applyAxisLimits(chart: ExcelScript.Chart, config: SpcConfig, plottedValues: number[]): AxisBounds {
+  const axis = chart.getAxes().getValueAxis();
+  const autoBounds = calculateAutoAxisBounds(plottedValues, config.numberFormat);
+  const minimum = config.minAxis !== null
+    ? normaliseAxisValue(config.minAxis, config.numberFormat, true)
+    : autoBounds.minimum;
+  const maximum = config.maxAxis !== null
+    ? normaliseAxisValue(config.maxAxis, config.numberFormat, false)
+    : autoBounds.maximum;
+
+  if (minimum !== null) axis.setMinimum(minimum);
+  if (maximum !== null) axis.setMaximum(maximum);
+
+  return { minimum, maximum };
+}
+
+function writeSpcAxisSettings(front: ExcelScript.Worksheet, bounds: AxisBounds, config: SpcConfig): void {
+  const output: (number | string)[][] = [[""], [""]];
+  if (bounds.minimum !== null) output[0][0] = bounds.minimum;
+  if (bounds.maximum !== null) output[1][0] = bounds.maximum;
+
+  const axisCellRange = front.getRange("AA13:AA14");
+  axisCellRange.setValues(output);
+  axisCellRange.setNumberFormat(axisFormat(config.numberFormat));
+}
+
+
+function getSpcObservedAndControlLimitAxisValues(result: SpcBuildResult, config: SpcConfig): number[] {
+  const values: number[] = [];
+  for (const row of result.rows) {
+    // SPC axis must allow for both the observed data and control limits.
+    // AA13 = MIN(lowest actual data point, lowest LCL) - 10 percentage points.
+    // AA14 = MAX(highest actual data point, highest UCL) + 10 percentage points.
+    // Target, mean, interventions and recalculation markers are excluded.
+    addNumber(values, row.value);
+    addNumber(values, row.lcl);
+    addNumber(values, row.ucl);
+  }
+  return values;
+}
+
+function getSpcAxisValues(result: SpcBuildResult, config: SpcConfig): number[] {
+  const values: number[] = [];
+  for (const row of result.rows) {
+    addNumber(values, row.value);
+    addNumber(values, row.mean);
+    addNumber(values, row.ucl);
+    addNumber(values, row.lcl);
+    addNumber(values, row.specialCauseHigh);
+    addNumber(values, row.specialCauseLow);
+    addNumber(values, row.shiftHigh);
+    addNumber(values, row.shiftLow);
+    addNumber(values, row.trendHigh);
+    addNumber(values, row.trendLow);
+    addNumber(values, row.twoOfThreeHigh);
+    addNumber(values, row.twoOfThreeLow);
+    for (const interventionValue of row.interventionValues) addNumber(values, interventionValue);
+    for (const recalculationValue of row.recalculationValues) addNumber(values, recalculationValue);
+  }
+  addNumber(values, config.target);
+  return values;
+}
+
+function getMovingRangeAxisValues(result: SpcBuildResult): number[] {
+  const values: number[] = [];
+  for (const row of result.rows) {
+    addNumber(values, row.movingRange);
+    addNumber(values, row.mrMean);
+    addNumber(values, row.mrUcl);
+  }
+  return values;
+}
+
+function addNumber(values: number[], value: number | null): void {
+  if (value !== null && !isNaN(value)) values.push(value);
+}
+
+function calculateAutoAxisBounds(values: number[], numberFormat: string): { minimum: number | null; maximum: number | null } {
+  const clean: number[] = values.filter((value: number) => typeof value === "number" && !isNaN(value));
+  if (clean.length === 0) return { minimum: null, maximum: null };
+
+  const minValue: number = Math.min(...clean);
+  const maxValue: number = Math.max(...clean);
+  const padding: number = axisPadding(numberFormat, clean);
+
+  let minimum: number = minValue - padding;
+  let maximum: number = maxValue + padding;
+
+  // Percentage charts are held as decimal values in the workbook, e.g. 20% = 0.20.
+  // For SPC, the input values include actual data points, LCL and UCL, so:
+  // AA13 is MIN(actual values, LCL) minus 10 percentage points (0.10), and
+  // AA14 is MAX(actual values, UCL) plus 10 percentage points (0.10).
+
+  if (maximum <= minimum) {
+    maximum = minimum + padding * 2;
+  }
+
+  return { minimum, maximum };
+}
+
+function axisPadding(numberFormat: string, values: number[]): number {
+  const minValue: number = Math.min(...values);
+  const maxValue: number = Math.max(...values);
+
+  if (numberFormat === "Percentage") {
+    const maxAbs: number = Math.max(...values.map((value: number) => Math.abs(value)));
+    // If percentages are stored as decimals, 10 percentage points is 0.10.
+    return maxAbs <= 2 ? 0.1 : 10;
+  }
+
+  // Number mode uses proportional padding so charts work for small and large counts.
+  const range: number = maxValue - minValue;
+  if (range > 0) return range * 0.1;
+
+  const fallbackBase: number = Math.max(Math.abs(maxValue), 1);
+  return fallbackBase * 0.1;
+}
+
+function normaliseAxisValue(value: number, numberFormat: string, isMinimum: boolean): number {
+  if (numberFormat !== "Percentage") return value;
+  if (isMinimum && value > 1) return value / 100;
+  if (!isMinimum && value > 2) return value / 100;
+  return value;
+}
+
+function average(values: number[]): number | null {
+  const clean = values.filter(v => typeof v === "number" && !isNaN(v));
+  if (clean.length === 0) return null;
+  return clean.reduce((a, b) => a + b, 0) / clean.length;
+}
+
+function toNumber(value: string | number | boolean | null): number | null {
+  if (typeof value === "number" && !isNaN(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed: number = Number(value.replace("%", ""));
+    if (!isNaN(parsed)) return value.indexOf("%") >= 0 ? parsed / 100 : parsed;
+  }
+  return null;
+}
+
+function toExcelDateNumber(value: string | number | boolean | null): number | null {
+  if (typeof value === "number" && !isNaN(value) && value > 0) return Math.floor(value);
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed: number = Date.parse(value);
+    if (!isNaN(parsed)) return Math.floor(25569 + parsed / 86400000);
+  }
+  return null;
+}
+
+function sameExcelDate(a: number, b: number): boolean {
+  return Math.floor(a) === Math.floor(b);
+}
+
+function blank(value: number | null): number | string {
+  return value === null || isNaN(value) ? "" : value;
+}
+
+function axisFormat(numberFormat: string): string {
+  switch (numberFormat) {
+    case "Number": return "#,##0.0";
+    case "Percentage":
+    default: return "0.0%";
+  }
+}
+
+function excelDateFormat(dateFormat: string): string {
+  return dateFormat && dateFormat.trim() !== "" ? dateFormat : "mmm yy";
+}
+
+function formatNumber(value: number, config: SpcConfig): string {
+  if (config.numberFormat === "Percentage") return `${(value * 100).toFixed(1)}%`;
+  return value.toFixed(1);
+}
+
+
+/*
+SPC O365 XmR
+
+Office 365 Statistical Process Control (XmR) tool.
+
+Developed by Assegai Studios.
+
+This tool was independently developed using Office Scripts
+to provide SPC charting functionality within Microsoft 365
+and Excel Online.
+
+It is not affiliated with, endorsed by, or supported by
+NHS England.
+
+Users should validate outputs and ensure charts are interpreted
+appropriately before using them to support operational,
+quality improvement, or clinical decisions.
+*/
